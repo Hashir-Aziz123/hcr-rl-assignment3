@@ -1,0 +1,25 @@
+experiment_name: "exp_b3_m3_curriculum"
+description: "Component B Single-Factor Ablation: B0 + M3 (Smooth Probabilistic Terrain Curriculum)."
+
+# Default algorithm block; automatically synchronized to Component A winner by run_experiments.py
+algorithm:
+  name: "sac"
+  net_arch: [128, 128]
+  params:
+    learning_rate: 0.0003
+    buffer_size: 200000
+    learning_starts: 5000
+    batch_size: 128
+    tau: 0.005
+    gamma: 0.99
+    train_freq: [1, "step"]
+    gradient_steps: 1
+    ent_coef: "auto"
+
+modifications:
+  m1_obs_terrain:
+    enabled: false
+  m2_shaped_reward:
+    enabled: false
+  m3_curriculum:
+    enabled: true

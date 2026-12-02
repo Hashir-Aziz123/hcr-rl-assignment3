@@ -1,0 +1,12 @@
+# CS-368 RL Assignment 3 Dependencies
+# System prerequisite on Ubuntu/Kaggle/Colab before pip install:
+#   sudo apt-get update && sudo apt-get install -y swig
+
+hill-climb-racing-env>=0.1.0
+gymnasium>=0.29.0
+stable-baselines3[extra]>=2.3.0
+numpy>=1.24.0
+pandas>=2.0.0
+pyyaml>=6.0
+matplotlib>=3.7.0
+scipy>=1.10.0

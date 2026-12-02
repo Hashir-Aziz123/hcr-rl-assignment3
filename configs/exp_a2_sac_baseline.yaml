@@ -1,0 +1,16 @@
+experiment_name: "exp_a2_sac_baseline"
+description: "Component A: Off-policy SAC baseline on normalized continuous action space (CPU-tuned)."
+
+algorithm:
+  name: "sac"
+  net_arch: [128, 128]
+  params:
+    learning_rate: 0.0003
+    buffer_size: 200000
+    learning_starts: 5000
+    batch_size: 128
+    tau: 0.005
+    gamma: 0.99
+    train_freq: [1, "step"]          # With n_envs=4: 1 gradient update per 4 env steps (CPU-fast)
+    gradient_steps: 1
+    ent_coef: "auto"

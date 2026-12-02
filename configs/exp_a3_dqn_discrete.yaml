@@ -1,0 +1,23 @@
+experiment_name: "exp_a3_dqn_discrete"
+description: "Component A (Optional 3rd Comparator): Off-policy DQN on discrete_3 action space."
+
+env:
+  action_space: "discrete_3"
+  normalize_continuous_action: false
+
+algorithm:
+  name: "dqn"
+  net_arch: [128, 128]
+  params:
+    learning_rate: 0.0005
+    buffer_size: 150000
+    learning_starts: 5000
+    batch_size: 128
+    tau: 1.0
+    gamma: 0.99
+    train_freq: [1, "step"]          # With n_envs=4: 1 gradient update per 4 env steps
+    gradient_steps: 1
+    target_update_interval: 2000
+    exploration_fraction: 0.25
+    exploration_initial_eps: 1.0
+    exploration_final_eps: 0.05

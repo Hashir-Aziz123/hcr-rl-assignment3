@@ -1,0 +1,40 @@
+# Shared defaults merged automatically into every experiment YAML config.
+# Any key specified in an individual exp_*.yaml overrides the value below.
+
+env:
+  action_space: "continuous"
+  reward_function: "distance"
+  reward_type: "soft"
+  max_steps: 1200                    # Built-in stuck detector (20s at 60 FPS without crossing 20m)
+  max_episode_steps: 8000            # Uniform outer TimeLimit (133s at 60 FPS -> defines 'timeout')
+  original_noise: false              # Target steep Perlin terrain (default evaluation target)
+  normalize_continuous_action: true  # Maps [-1, 1] -> [-13, 13] identically for PPO & SAC
+
+training:
+  device: "cpu"                      # CPU-only Kaggle execution (no GPU required)
+  total_timesteps: 400000            # Equal environment-step budget across all configs
+  n_envs: 4                          # 4 parallel Box2D workers on Kaggle 4-vCPU runtime
+  use_subproc: true                  # SubprocVecEnv for true multi-core Box2D parallelism
+  eval_freq: 20000                   # Evaluate deterministically on 20 val seeds every 20k steps
+  seeds: [101, 202, 303]             # Minimum 3 independent training seeds (mean +/- std)
+
+modifications:
+  m1_obs_terrain:
+    enabled: false
+    lookahead_distances_m: [1.0, 2.0, 3.5, 5.0, 7.5, 10.0, 14.0, 18.0]
+    height_scale_m: 5.0
+  m2_shaped_reward:
+    enabled: false
+    w_prog: 2.0
+    w_vel: 0.05
+    w_time: 0.005
+    w_tilt: 0.15
+    safe_tilt_deg: 35.0
+    w_jerk: 0.02
+    frontier_margin_m: 5.0
+    success_bonus: 100.0
+    failure_penalty: -100.0
+  m3_curriculum:
+    enabled: false
+    p_start: 0.15
+    ramp_fraction: 0.40
