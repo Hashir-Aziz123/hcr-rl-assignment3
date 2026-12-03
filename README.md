@@ -42,9 +42,13 @@ code-files/
 1. Upload this `code-files/` directory (or zip it as `hcr-assignment3-code.zip`) as a **Kaggle Dataset**.
 2. Create a new Kaggle Notebook by importing `notebooks/hill_climb_rl_experiments.ipynb` and attach your Dataset via **Add Input**.
 3. Set **Accelerator = None (CPU)** and **Internet = ON**.
-4. First set `RUN_STAGE = "smoke_test"` and run (~2 min) to verify `swig`, Box2D, wrappers, disjoint safe seeds, and CPU FPS.
-5. Then set `RUN_STAGE = "all"` (or run `"component_a"`, `"component_b"`, `"eval_and_plot"` sequentially / in parallel CPU commits) and click **Save Version → Save & Run All (Commit)**.
-6. Download `/kaggle/working/outputs/results_bundle.zip` when complete.
+4. First set `RUN_STAGE = "smoke_test"` and run (~5 min) to verify `swig`, Box2D, wrappers, disjoint safe seeds, CPU FPS, and pause/resume (`[resume_selftest] PASSED`).
+5. Then set `RUN_STAGE = "all"` and click **Save Version → Save & Run All (Commit)**.
+6. The full pipeline needs more than Kaggle's 12 h limit, so after `TIME_BUDGET_HOURS` (default 11.25 h) it **pauses itself**: the seed in progress is checkpointed (model + replay buffer + learning curve), `outputs/RUN_STATUS.json` reports `paused`, and the notebook finishes normally so Kaggle keeps every output file.
+7. To continue, attach the latest version's output (**Add Input → Notebook Output Files**) and commit again. `PREVIOUS_OUTPUT_DIR = "auto"` merges it in: finished seeds are skipped, the paused seed resumes from its checkpoint, and finished held-out evaluations are reused (cached per model in `runs/<exp>/seed_<n>/test_eval_best_model.csv`).
+8. Repeat until the last cell prints `RUN STATUS: COMPLETE`, then download `/kaggle/working/outputs/results_bundle.zip`.
+
+> Resumed runs are not bit-identical to an uninterrupted run (the resumed segment draws a fresh terrain sequence and torch RNG state). `train_meta.json` records `resume_count` and `resumed_from_steps` for every seed so this can be disclosed in the report.
 
 ---
 

@@ -13,7 +13,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
-import time
+import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -22,9 +22,11 @@ import yaml
 from stable_baselines3 import DQN, PPO, SAC
 from stable_baselines3.common.callbacks import CallbackList
 
-from .callbacks import CurriculumProgressCallback, TrueTaskEvalCallback
+from . import time_budget
+from .callbacks import CurriculumProgressCallback, TimeBudgetCheckpointCallback, TrueTaskEvalCallback
 from .env_factory import load_experiment_config, make_train_vec_env
 from .seed_utils import build_or_load_seed_pools, ensure_headless_sdl, set_global_seeds
+from .time_budget import TimeBudgetExhausted
 
 ALGO_REGISTRY = {
     "ppo": PPO,
@@ -74,6 +76,24 @@ def build_sb3_model(
     )
 
 
+def load_resume_state(ckpt_dir: Path) -> Optional[Dict[str, Any]]:
+    """Return the checkpoint state of a paused run, or None if there is no usable checkpoint."""
+    state_path = ckpt_dir / "state.json"
+    if not state_path.exists():
+        return None
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"[train] Ignoring unreadable checkpoint {state_path} ({exc}); starting fresh.")
+        return None
+    files = [state.get("model_file"), state.get("replay_buffer_file")]
+    missing = [f for f in files if f and not (ckpt_dir / f).exists()]
+    if missing:
+        print(f"[train] Checkpoint {ckpt_dir} is missing {missing}; starting fresh.")
+        return None
+    return state
+
+
 def train_single_seed(
     cfg: Dict[str, Any],
     seed: int,
@@ -93,8 +113,12 @@ def train_single_seed(
         with meta_path.open("r", encoding="utf-8") as f:
             return json.load(f)
 
+    if time_budget.expired():
+        raise TimeBudgetExhausted(f"Time budget reached before starting {exp_name} seed={seed}.")
+
     run_dir.mkdir(parents=True, exist_ok=True)
-    set_global_seeds(seed)
+    ckpt_dir = run_dir / "ckpt"
+    resume_state = load_resume_state(ckpt_dir)
 
     total_timesteps = int(cfg["training"]["total_timesteps"])
     eval_freq = int(cfg["training"].get("eval_freq", 20000))
@@ -106,27 +130,51 @@ def train_single_seed(
     with (run_dir / "run_config_snapshot.yaml").open("w", encoding="utf-8") as f:
         yaml.safe_dump(snapshot, f, sort_keys=False)
 
+    resume_count = int(resume_state.get("resume_count", 0)) + 1 if resume_state else 0
+    resumed_from = list(resume_state.get("resumed_from_steps", [])) if resume_state else []
+    if resume_state:
+        resumed_from.append(int(resume_state["num_timesteps"]))
+
     print("=" * 78)
     print(
-        f"[train] START: {exp_name} | algo={algo_name.upper()} | seed={seed} | "
-        f"budget={total_timesteps:,} steps | device={cfg['training'].get('device', 'cpu')}"
+        f"[train] {'RESUME' if resume_state else 'START'}: {exp_name} | algo={algo_name.upper()} | "
+        f"seed={seed} | budget={total_timesteps:,} steps"
+        + (f" | from step {resume_state['num_timesteps']:,}" if resume_state else "")
+        + f" | device={cfg['training'].get('device', 'cpu')} | {time_budget.describe_remaining()}"
     )
     print("=" * 78)
 
-    t0 = time.time()
+    # A resumed segment uses a shifted seed so the training workers draw a fresh terrain
+    # sequence instead of replaying the exact terrains seen at the start of the run.
+    segment_seed = int(seed) + 7919 * resume_count
+    set_global_seeds(segment_seed)
+
     vec_env = make_train_vec_env(cfg=cfg, seed_pools=seed_pools, run_seed=seed)
     try:
-        model = build_sb3_model(cfg=cfg, vec_env=vec_env, seed=seed)
-
-        callbacks = [
-            TrueTaskEvalCallback(
-                cfg=cfg,
-                val_seeds=seed_pools["val_hard"],
-                run_dir=run_dir,
-                eval_freq=eval_freq,
-                verbose=1,
+        eval_cb = TrueTaskEvalCallback(
+            cfg=cfg,
+            val_seeds=seed_pools["val_hard"],
+            run_dir=run_dir,
+            eval_freq=eval_freq,
+            verbose=1,
+        )
+        if resume_state:
+            algo_cls = ALGO_REGISTRY[algo_name]
+            model = algo_cls.load(
+                str(ckpt_dir / resume_state["model_file"]),
+                env=vec_env,
+                device=str(cfg["training"].get("device", "cpu")),
             )
-        ]
+            if resume_state.get("replay_buffer_file"):
+                model.load_replay_buffer(str(ckpt_dir / resume_state["replay_buffer_file"]))
+            model.set_random_seed(segment_seed)
+            eval_cb.load_state(resume_state["eval_state"])
+        else:
+            model = build_sb3_model(cfg=cfg, vec_env=vec_env, seed=seed)
+
+        ckpt_cb = TimeBudgetCheckpointCallback(eval_callback=eval_cb, ckpt_dir=ckpt_dir, verbose=1)
+        ckpt_cb.extra_state = {"resume_count": resume_count, "resumed_from_steps": resumed_from}
+        callbacks = [eval_cb]
         if bool(cfg.get("modifications", {}).get("m3_curriculum", {}).get("enabled", False)):
             callbacks.append(
                 CurriculumProgressCallback(
@@ -135,15 +183,25 @@ def train_single_seed(
                     verbose=0,
                 )
             )
+        callbacks.append(ckpt_cb)  # last: checkpoints right after an eval at the same step
 
-        model.learn(
-            total_timesteps=total_timesteps,
-            callback=CallbackList(callbacks),
-            progress_bar=False,
-        )
+        remaining_steps = total_timesteps - int(model.num_timesteps)
+        if remaining_steps > 0:
+            model.learn(
+                total_timesteps=remaining_steps,
+                callback=CallbackList(callbacks),
+                progress_bar=False,
+                reset_num_timesteps=not bool(resume_state),
+            )
+        if ckpt_cb.stopped_by_deadline:
+            raise TimeBudgetExhausted(
+                f"Paused {exp_name} seed={seed} at {model.num_timesteps:,}/{total_timesteps:,} steps "
+                f"(checkpoint saved; will resume next session)."
+            )
+
         model.save(str(run_dir / "final_model"))
-        elapsed = time.time() - t0
-        eval_cb: TrueTaskEvalCallback = callbacks[0]  # type: ignore[assignment]
+        # Training wall-clock summed over all sessions (time lost after a hard kill is excluded).
+        elapsed = eval_cb.elapsed_sec() if eval_cb._start_time else eval_cb._elapsed_offset
         final_val = eval_cb.history[-1] if eval_cb.history else {}
 
         meta = {
@@ -157,11 +215,15 @@ def train_single_seed(
             "final_val_score": float(final_val.get("mean_score", 0.0)),
             "final_val_speed": float(final_val.get("mean_speed", 0.0)),
             "final_val_success_rate": float(final_val.get("success_rate", 0.0)),
+            "resume_count": resume_count,
+            "resumed_from_steps": resumed_from,
             "run_dir": str(run_dir),
         }
         with meta_path.open("w", encoding="utf-8") as f:
             json.dump(meta, f, indent=2)
         done_flag.write_text("ok\n", encoding="utf-8")
+        # The run is complete: drop the (large) replay-buffer checkpoint to keep outputs small.
+        shutil.rmtree(ckpt_dir, ignore_errors=True)
 
         print(
             f"[train] DONE: {exp_name} | seed={seed} | {elapsed/60:.2f} min "

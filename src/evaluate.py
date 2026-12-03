@@ -13,15 +13,18 @@ Outputs:
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
 import yaml
 from stable_baselines3 import DQN, PPO, SAC
 
+from . import time_budget
 from .env_factory import make_hill_racing_env
 from .seed_utils import build_or_load_seed_pools, ensure_headless_sdl
 
@@ -30,6 +33,40 @@ ALGO_CLASSES = {
     "sac": SAC,
     "dqn": DQN,
 }
+
+
+def _fingerprint(model_zip: Optional[Path], test_seeds: Sequence[int]) -> str:
+    """Identify (exact model file, exact test seed list) so cached results are never stale."""
+    h = hashlib.sha1()
+    if model_zip is not None:
+        h.update(model_zip.read_bytes())
+    h.update(json.dumps([int(s) for s in test_seeds]).encode("utf-8"))
+    return h.hexdigest()
+
+
+def _cached_or_evaluate(
+    cache_csv: Path,
+    fingerprint: str,
+    run_eval: Callable[[], List[Dict[str, Any]]],
+) -> List[Dict[str, Any]]:
+    """Reuse `<cache_csv>` when its fingerprint matches, else evaluate and cache the records.
+
+    Per-model caching lets the (multi-hour) held-out evaluation resume across Kaggle sessions.
+    """
+    meta_path = cache_csv.with_suffix(".json")
+    if cache_csv.exists() and meta_path.exists():
+        try:
+            if json.loads(meta_path.read_text(encoding="utf-8")).get("fingerprint") == fingerprint:
+                print(f"             (cached: {cache_csv.name})")
+                return pd.read_csv(cache_csv).to_dict("records")
+        except Exception:
+            pass
+    records = run_eval()
+    if records:
+        cache_csv.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(records).to_csv(cache_csv, index=False)
+        meta_path.write_text(json.dumps({"fingerprint": fingerprint}), encoding="utf-8")
+    return records
 
 
 def _t_critical_95(n: int) -> float:
@@ -54,6 +91,7 @@ def evaluate_model_on_seeds(
     records: List[Dict[str, Any]] = []
     try:
         for ep_idx, t_seed in enumerate(test_seeds):
+            time_budget.check(f"held-out evaluation of {experiment_name} seed={train_seed}")
             obs, _ = env.reset(seed=int(t_seed))
             done = False
             ep_summary = None
@@ -208,6 +246,9 @@ def evaluate_all_runs(
             snap_path = seed_dir / "run_config_snapshot.yaml"
             if not snap_path.exists():
                 continue
+            if not (seed_dir / "done.flag").exists():
+                print(f"[evaluate] Skipping {exp_dir.name}/{seed_dir.name}: training not finished.")
+                continue
             with snap_path.open("r", encoding="utf-8") as f:
                 cfg = yaml.safe_load(f)
 
@@ -225,14 +266,23 @@ def evaluate_all_runs(
                 continue
 
             print(f"[evaluate] -> {exp_dir.name} | seed={train_seed} | {model_zip.name}")
-            model = algo_cls.load(str(model_zip), device="cpu")
-            recs = evaluate_model_on_seeds(
-                model=model,
-                cfg=cfg,
-                test_seeds=test_seeds,
-                experiment_name=exp_dir.name,
-                train_seed=train_seed,
-                algo_name=algo_name,
+
+            def _run(model_zip=model_zip, algo_cls=algo_cls, cfg=cfg, exp_name=exp_dir.name,
+                     train_seed=train_seed, algo_name=algo_name) -> List[Dict[str, Any]]:
+                model = algo_cls.load(str(model_zip), device="cpu")
+                return evaluate_model_on_seeds(
+                    model=model,
+                    cfg=cfg,
+                    test_seeds=test_seeds,
+                    experiment_name=exp_name,
+                    train_seed=train_seed,
+                    algo_name=algo_name,
+                )
+
+            recs = _cached_or_evaluate(
+                cache_csv=seed_dir / f"test_eval_{model_zip.stem}.csv",
+                fingerprint=_fingerprint(model_zip, test_seeds),
+                run_eval=_run,
             )
             mean_sc = float(np.mean([r["score"] for r in recs]))
             succ = float(np.mean([r["success"] for r in recs])) * 100.0
@@ -244,7 +294,13 @@ def evaluate_all_runs(
             all_records.extend(recs)
 
     if include_repo_reference:
-        all_records.extend(evaluate_repo_reference_baseline(test_seeds=test_seeds))
+        all_records.extend(
+            _cached_or_evaluate(
+                cache_csv=tables_dir / "cache_ref_repo_ppo_1m.csv",
+                fingerprint=_fingerprint(None, test_seeds),
+                run_eval=lambda: evaluate_repo_reference_baseline(test_seeds=test_seeds),
+            )
+        )
 
     if not all_records:
         raise RuntimeError(f"No completed runs found under {runs_dir} to evaluate.")

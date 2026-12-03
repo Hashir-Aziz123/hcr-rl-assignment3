@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -24,7 +25,9 @@ from src.env_factory import load_experiment_config
 from src.evaluate import evaluate_all_runs
 from src.failure_analysis import run_failure_analysis
 from src.plotting import generate_all_plots
+from src import time_budget
 from src.seed_utils import build_or_load_seed_pools, ensure_headless_sdl
+from src.time_budget import TimeBudgetExhausted
 from src.train import train_experiment
 
 COMPONENT_A_CORE = [
@@ -131,6 +134,96 @@ def run_smoke_test(
             skip_if_done=False,
         )
     print(f"[smoke_test] End-to-end training & validation callbacks verified cleanly in {smoke_root}!")
+    run_resume_selftest(configs_dir, smoke_root, seed_pools_path)
+
+
+def run_resume_selftest(configs_dir: Path, smoke_root: Path, seed_pools_path: Path) -> None:
+    """Pause a short SAC run via the time budget, then resume it and check it completes."""
+    import shutil
+
+    from src.train import train_single_seed
+
+    seed_pools = build_or_load_seed_pools(seed_pools_path)
+    cfg = load_experiment_config(configs_dir / "exp_a2_sac_baseline.yaml")
+    cfg["experiment_name"] = "resume_selftest"
+    cfg["training"]["total_timesteps"] = 10000
+    cfg["training"]["eval_freq"] = 2000
+    cfg["algorithm"]["params"]["learning_starts"] = 500
+    run_dir = smoke_root / "runs" / "resume_selftest" / "seed_101"
+    shutil.rmtree(run_dir, ignore_errors=True)
+
+    print("\n[resume_selftest] Phase 1: train with a 45 s budget (should pause mid-run)...")
+    time_budget.set_deadline(time.time() + 45)
+    try:
+        train_single_seed(cfg=cfg, seed=101, output_root=smoke_root, seed_pools=seed_pools)
+        raise AssertionError("expected the run to pause at the deadline, but it finished")
+    except TimeBudgetExhausted as exc:
+        print(f"[resume_selftest] paused as expected: {exc}")
+    finally:
+        time_budget.set_deadline(None)
+    state = json.loads((run_dir / "ckpt" / "state.json").read_text(encoding="utf-8"))
+    paused_at = int(state["num_timesteps"])
+    assert 0 < paused_at < 10000 and state["replay_buffer_file"], state
+    assert not (run_dir / "done.flag").exists()
+
+    print(f"[resume_selftest] Phase 2: resume from step {paused_at:,} without a deadline...")
+    meta = train_single_seed(cfg=cfg, seed=101, output_root=smoke_root, seed_pools=seed_pools)
+    assert (run_dir / "done.flag").exists() and not (run_dir / "ckpt").exists()
+    assert meta["resume_count"] == 1 and meta["resumed_from_steps"] == [paused_at], meta
+    import pandas as pd
+
+    steps = pd.read_csv(run_dir / "eval_history.csv")["timesteps"].tolist()
+    assert steps == sorted(set(steps)) and steps[0] == 0 and steps[-1] == 10000, steps
+    print(f"[resume_selftest] PASSED: paused at {paused_at:,}, resumed to 10,000; learning curve {steps}")
+
+
+def collect_progress(
+    configs_dir: Path, output_root: Path, include_dqn: bool, seeds: Optional[List[int]] = None
+) -> List[Dict[str, Any]]:
+    """Per (experiment, seed): 'done', 'paused @ N steps', or 'not started'."""
+    exp_names = list(COMPONENT_A_CORE) + list(COMPONENT_B_CONFIGS)
+    if include_dqn or (output_root / "runs" / COMPONENT_A_OPTIONAL[0]).exists():
+        exp_names[2:2] = list(COMPONENT_A_OPTIONAL)
+    rows = []
+    for exp_name in exp_names:
+        cfg = load_experiment_config(configs_dir / f"{exp_name}.yaml")
+        for s in seeds or [int(x) for x in cfg["training"]["seeds"]]:
+            run_dir = output_root / "runs" / exp_name / f"seed_{s}"
+            state_path = run_dir / "ckpt" / "state.json"
+            if (run_dir / "done.flag").exists():
+                status = "done"
+            elif state_path.exists():
+                steps = json.loads(state_path.read_text(encoding="utf-8"))["num_timesteps"]
+                status = f"paused @ {steps:,} steps"
+            else:
+                status = "not started"
+            rows.append({"experiment": exp_name, "seed": int(s), "status": status})
+    return rows
+
+
+def write_run_status(
+    output_root: Path, status: str, message: str, stage: str, progress: List[Dict[str, Any]]
+) -> None:
+    n_done = sum(r["status"] == "done" for r in progress)
+    tables_ready = (output_root / "tables" / "eval_summary.csv").exists()
+    payload = {
+        "status": status,
+        "stage": stage,
+        "message": message,
+        "training_runs_done": f"{n_done}/{len(progress)}",
+        "eval_tables_ready": tables_ready,
+        "progress": progress,
+    }
+    output_root.mkdir(parents=True, exist_ok=True)
+    (output_root / "RUN_STATUS.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    print("\n" + "=" * 78)
+    print(f"RUN STATUS: {status.upper()}  |  training runs done: {n_done}/{len(progress)}")
+    print(f"  {message}")
+    print("-" * 78)
+    for r in progress:
+        print(f"  {r['experiment']:<26} seed={r['seed']:<4} {r['status']}")
+    print("=" * 78 + "\n")
 
 
 def main() -> None:
@@ -164,11 +257,20 @@ def main() -> None:
     parser.add_argument("--timesteps", type=int, default=None, help="Override total_timesteps.")
     parser.add_argument("--force", action="store_true", help="Re-run completed seeds.")
     parser.add_argument("--no-repo-ref", action="store_true", help="Skip external repo PPO benchmark.")
+    parser.add_argument(
+        "--deadline-epoch",
+        type=float,
+        default=None,
+        help="Absolute UNIX time at which to pause cleanly (checkpoint + exit 0) so the "
+        "notebook can save outputs before the platform's hard runtime limit.",
+    )
     args = parser.parse_args()
 
     configs_dir = Path(args.configs_dir)
     output_root = Path(args.output_dir)
     seed_pools_path = Path(args.seed_pools)
+    time_budget.set_deadline(args.deadline_epoch)
+    print(f"[run_experiments] Stage={args.stage} | time budget: {time_budget.describe_remaining()}")
 
     # Always ensure safe seed pools exist up front
     build_or_load_seed_pools(seed_pools_path)
@@ -177,6 +279,39 @@ def main() -> None:
         run_smoke_test(configs_dir, output_root, seed_pools_path, include_dqn=args.include_dqn)
         return
 
+    try:
+        run_stages(args, configs_dir, output_root, seed_pools_path)
+    except TimeBudgetExhausted as exc:
+        progress = collect_progress(configs_dir, output_root, args.include_dqn, args.seeds)
+        write_run_status(
+            output_root,
+            status="paused",
+            message=f"{exc} Re-run the notebook with this version's output attached as input "
+            "to continue from here.",
+            stage=args.stage,
+            progress=progress,
+        )
+        return
+
+    progress = collect_progress(configs_dir, output_root, args.include_dqn, args.seeds)
+    finished_all = args.stage in ("all", "eval_and_plot") and (output_root / "tables" / "eval_summary.csv").exists()
+    write_run_status(
+        output_root,
+        status="complete" if finished_all else "stage_complete",
+        message=(
+            "All training, held-out evaluation, failure analysis and plots are finished."
+            if finished_all
+            else f"Stage '{args.stage}' finished."
+        ),
+        stage=args.stage,
+        progress=progress,
+    )
+
+
+def run_stages(args: argparse.Namespace, configs_dir: Path, output_root: Path, seed_pools_path: Path) -> None:
+    """Run the requested stages. Finished seeds are skipped, paused seeds resume from their
+    checkpoint, and cached held-out evaluations are reused, so calling this repeatedly across
+    Kaggle sessions converges to the full pipeline. Raises TimeBudgetExhausted at the deadline."""
     if args.stage in ("component_a", "all"):
         comp_a_list = list(COMPONENT_A_CORE) + (list(COMPONENT_A_OPTIONAL) if args.include_dqn else [])
         if args.configs:
